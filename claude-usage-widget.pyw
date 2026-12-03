@@ -143,6 +143,9 @@ def short(label, names):
 # --- piattaforma: Win32 o macOS/Linux -------------------------------------------
 UPDATE_EVERY = 600  # s fra due controlli dal widget; in rete si va solo ogni update.interval_h ore
 BG_EVERY = 30  # s fra due giri del thread delle utenze; la rete la decide account_cycle (ogni interval)
+# Oltre questo un poll e' appeso: API, claude -p, invio della pausa e chiusura dell'albero al massimo, piu'
+# un minuto. Il 2026-12-03 un poll e' rimasto fermo 3 ore e il widget non ne lanciava altri
+POLL_STUCK = ug.API_TIMEOUT + ug.POLL_TIMEOUT + ug.SEND_TIMEOUT + 2 * ug.KILL_TIMEOUT + 60
 UPDATE_MARK = "⚠"  # aggiornamento disponibile: tasto destro, Aggiorna a vX
 
 if IS_WIN:
@@ -331,7 +334,9 @@ class Widget:
         self.show = show  # evento segnalato da un secondo avvio
         self.state, self.state_mtime, self.cfg_mtime = {}, None, None
         self.cfg = json.loads(json.dumps(ug.DEFAULTS))  # copia: se la config non si legge
-        self.cfg_err, self.shown, self.running, self.last_run, self.errs = "", None, set(), {}, {}
+        # running: provider -> gettone del suo worker. Un worker scartato perche' appeso, se mai finisce,
+        # non toglie il gettone di quello nuovo
+        self.cfg_err, self.shown, self.running, self.last_run, self.errs = "", None, {}, {}, {}
         self.p, self.win, self.win_vars, self.save_job, self.cfg_job = load_prefs(), None, [], None, None
         self.geom, self.menu_open, self.moved = None, False, False
         self.rows, self.editing, self.edit_close = [], False, None
@@ -1521,19 +1526,41 @@ class Widget:
             setattr(self, attr + "_mtime", mtime)
 
     def run(self, name, force=False):
-        self.running.add(name)
+        token = object()
+        self.running[name] = token
         self.last_run[name] = time.time()
-        threading.Thread(target=self.worker, args=(name, force), daemon=True).start()
+        threading.Thread(target=self.worker, args=(name, force, token), daemon=True).start()
 
-    def worker(self, name, force):
+    def worker(self, name, force, token):
         try:
             ug.poll(name, force=force)
-            self.errs.pop(name, None)
+            if self.running.get(name) is token:
+                self.errs.pop(name, None)
         except Exception as e:  # un bug non deve fermare il loop, ma si deve vedere
-            self.errs[name] = f"errore: {e}"
+            if self.running.get(name) is token:
+                self.errs[name] = f"errore: {e}"
         finally:
-            self.running.discard(name)
+            if self.running.get(name) is token:
+                self.running.pop(name, None)
             self.state_mtime = None  # rilegge lo state al prossimo tick
+
+    def poll_due(self, name, pc):
+        """Epoch del prossimo poll lanciato da qui. Il giro lanciato da qui conta anche se lo state non
+        lo dice ancora, o se e' saltato; poll_at solo se chiesto dopo quel giro (ping, rete giu')."""
+        st, ran = self.state.get(name, {}), self.last_run.get(name, 0)
+        due = max(num(st.get("poll_epoch")), ran) + ug.interval(name, pc, st)
+        at = num(st.get("poll_at"))
+        return min(due, at) if at > ran else due
+
+    def unstick(self, name, now):
+        """Un poll oltre POLL_STUCK si lascia al suo thread, che non si puo' fermare, e se ne lancia
+        un altro: il suo lock vale come morto dopo CODEX_TIMEOUT + 30 s."""
+        age = now - self.last_run.get(name, now)
+        if name not in self.running or age < POLL_STUCK:
+            return False
+        ug.log(name, f"poll fermo da {ug.fmt_left(age)}: lo lascio e ne lancio un altro")
+        self.running.pop(name, None)
+        return True
 
     def poll_now(self):
         for name in ug.PROVIDERS:
@@ -1693,10 +1720,10 @@ class Widget:
                 if pc["enabled"]:
                     # col blocco attivo: se qualcuno l'ha tolto si rimette subito, non al prossimo poll
                     ug.enforce_block(name, pc, self.state.get(name, {}))
+                self.unstick(name, now)
                 if not pc["enabled"] or name in self.running:
                     continue  # spento: nessun controllo
-                last = max(num(self.state.get(name, {}).get("poll_epoch")), self.last_run.get(name, 0))
-                if now - last >= ug.interval(name, pc, self.state.get(name, {})):
+                if now >= self.poll_due(name, pc):
                     self.run(name)
             self.render(now)
             if self.show and (IS_WIN and K32.WaitForSingleObject(self.show, 0) == 0 or

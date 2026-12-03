@@ -63,6 +63,7 @@ Config ~/.claude/usage-guard.json, state ~/.claude/usage-guard.state.json,
 log ~/.claude/usage-guard.log.
 """
 import contextlib
+import errno
 import glob
 import hashlib
 import json
@@ -70,6 +71,8 @@ import os
 import queue
 import re
 import shutil
+import signal
+import socket
 import ssl
 import stat
 import subprocess
@@ -133,7 +136,11 @@ POLL_TIMEOUT = 120
 API_TIMEOUT = 15
 CODEX_TIMEOUT = 90  # l'app-server impiega ~20s solo a partire
 SEND_TIMEOUT = 180
-SPEND = "spesa"  # la finestra dei piani senza meter: la spesa del periodo, in % del tetto
+KILL_TIMEOUT = 10  # s per chiudere l'albero di un claude -p oltre il timeout
+NET_RETRY = 30  # s: con la rete giu' (DNS, al risveglio dallo standby) il poll si riprova presto
+# la rete che manca, non il server: claude -p non avrebbe di meglio. Timeout e TLS non ci sono
+NET_ERRNOS = {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, 10050, 10051, 10065}  # 1005x: WSAE*
+SPEND ="spesa"  # la finestra dei piani senza meter: la spesa del periodo, in % del tetto
 RESET_SLACK = 120  # stessa finestra: il reset del testo di /usage e' al minuto, quello dell'API no
 MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
                                       "Nov", "Dec"), 1)}  # il testo di /usage e' in inglese
@@ -220,6 +227,11 @@ class LoginNeeded(PollError):
 
 class RateLimited(PollError):
     """HTTP 429: si aspetta prima di richiamare."""
+
+
+class NetDown(PollError):
+    """L'API non si raggiunge per la rete (DNS, rete assente o rifiutata): niente fallback su claude -p,
+    che non avrebbe la rete neanche lui, e un nuovo poll fra NET_RETRY s."""
 
 
 class Busy(Exception):
@@ -795,10 +807,14 @@ def read_claude(pc, blocked):
         if wait > 0:
             raise PollError(f"in pausa dopo un 429, ancora {fmt_left(wait)}")
         return read_claude_api()
+    except NetDown:
+        raise  # senza rete claude -p fallirebbe anche lui, dopo fino a POLL_TIMEOUT s
     except PollError as e:
         if src == "api":
             raise
         api_err = str(e)
+    # subito nel log: se claude -p si pianta, l'errore dell'API si vede lo stesso
+    log("claude", f"API: {api_err}, provo claude -p")
     try:
         r = read_claude_cli(pc, blocked)
     except PollError as e:
@@ -853,12 +869,27 @@ def read_claude_api():
         raise PollError({401: "token OAuth scaduto o revocato (401)",
                          403: "token OAuth senza permesso (403)"}.get(e.code, f"HTTP {e.code}"))
     except (urllib.error.URLError, OSError) as e:
-        raise PollError(f"non raggiungibile: {getattr(e, 'reason', e)}")
+        reason = getattr(e, "reason", e)
+        if net_down(reason):
+            raise NetDown(f"rete assente: {reason}")
+        raise PollError(f"non raggiungibile: {reason}")
     except ValueError as e:
         raise PollError(f"risposta non JSON: {e}")
     if not isinstance(body, dict):
         raise PollError("risposta senza oggetto JSON")
     return usage_from_body(body)
+
+
+def net_down(reason):
+    """Manca la rete, non il server: DNS che non risolve, rete assente, connessione rifiutata. Il
+    2026-12-03 alle 09:03, al risveglio dallo standby, getaddrinfo falliva e il fallback claude -p e'
+    rimasto appeso 3 ore. Timeout, reset e TLS no: li' claude -p ha senso (latenza fino a 17 s, la CA
+    del proxy aziendale che Python rifiuta e Claude Code accetta)."""
+    if isinstance(reason, (ssl.SSLError, TimeoutError)):
+        return False
+    if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+        return True
+    return isinstance(reason, OSError) and reason.errno in NET_ERRNOS
 
 
 def usage_from_body(body):
@@ -922,6 +953,51 @@ def extra_credits(x, r):
                  credits=f"{money(used, cur)}/{money(lim, cur) if lim > 0 else 'illimitato'}({round(pct)}%)")
 
 
+def run_cli(cmd, timeout, stdin_text=None):
+    """Un claude -p con stdout e stderr su file temporanei, mai su pipe. Il 2026-12-03, al risveglio
+    dallo standby, il claude.exe lanciato dallo shim claude.cmd e' rimasto sospeso: al timeout
+    subprocess.run ha ucciso solo il cmd.exe e poi, su Windows, ha aspettato senza timeout la fine
+    delle pipe, che il claude.exe orfano teneva aperte. Il poll e' rimasto appeso dalle 09:05 alle
+    12:30. Coi file si aspetta solo il processo, e al timeout si chiude tutto l'albero.
+    Ritorna (rc, stdout, stderr) in bytes; TimeoutExpired e OSError vanno al chiamante."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
+        if stdin_text is not None:
+            inp.write(stdin_text.encode())
+            inp.seek(0)
+        extra = {} if IS_WIN else {"start_new_session": True}  # un gruppo suo, da chiudere tutto
+        p = subprocess.Popen(cmd, cwd=tempfile.gettempdir(), stdout=out, stderr=err, creationflags=NOWIN,
+                             stdin=inp if stdin_text is not None else subprocess.DEVNULL, **extra)
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            kill_tree(p)
+            raise
+        out.seek(0)
+        err.seek(0)
+        return p.returncode, out.read(), err.read()
+
+
+def kill_tree(p):
+    """Il processo e i suoi figli. Su Windows claude e' lo shim claude.cmd: p.kill() chiude il cmd.exe e
+    lascia orfano il claude.exe vero. taskkill ha un suo timeout: anche lui puo' restare sospeso."""
+    if IS_WIN:
+        tk = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+        with contextlib.suppress(OSError):
+            k = subprocess.Popen([tk, "/T", "/F", "/PID", str(p.pid)], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NOWIN)
+            try:
+                k.wait(KILL_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                k.kill()
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        p.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        p.wait(KILL_TIMEOUT)
+
+
 def read_claude_cli(pc, blocked):
     exe = shutil.which("claude")
     if not exe:
@@ -931,14 +1007,13 @@ def read_claude_cli(pc, blocked):
     if blocked:
         cmd += unblocked_settings(pc)
     try:
-        p = subprocess.run(cmd, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL, capture_output=True,
-                           timeout=POLL_TIMEOUT, creationflags=NOWIN)
+        rc, raw, _ = run_cli(cmd, POLL_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise PollError(f"claude -p /usage oltre {POLL_TIMEOUT}s")
     except OSError as e:
         raise PollError(f"claude non avviabile: {e}")
     text, rep = "", None
-    for line in p.stdout.decode("utf-8", "replace").splitlines():
+    for line in raw.decode("utf-8", "replace").splitlines():
         try:
             o = json.loads(line)
         except ValueError:
@@ -954,7 +1029,7 @@ def read_claude_cli(pc, blocked):
     # Un output senza righe di usage non vale come 0%. Il testo di un piano a sola spesa non lo
     # conosciamo: vale anche l'usage_report, il suo "structured twin" dichiarato
     if "You are currently using your" not in text and not (rep or {}).get("rate_limits"):
-        raise PollError(f"nessun messaggio di /usage nell'output (rc={p.returncode})")
+        raise PollError(f"nessun messaggio di /usage nell'output (rc={rc})")
     r = {"windows": [], "mode": "overages" if "using your overages" in text else "subscription", "note": ""}
     rl = (rep or {}).get("rate_limits") or {}
     if isinstance(rl.get("limits"), list):
@@ -1256,14 +1331,13 @@ def send(pc, to, text):
         cmd += unblocked_settings(pc)
     try:
         # il prompt da stdin: su piu' righe, da argomento passerebbe male da uno shim .cmd
-        p = subprocess.run(cmd, input=prompt.encode(), cwd=tempfile.gettempdir(), capture_output=True,
-                           timeout=SEND_TIMEOUT, creationflags=NOWIN)
+        rc, raw, _ = run_cli(cmd, SEND_TIMEOUT, stdin_text=prompt)
     except subprocess.TimeoutExpired:
         raise PollError(f"claude -p oltre {SEND_TIMEOUT}s")
     except OSError as e:
         raise PollError(f"claude non avviabile: {e}")
     calls, out, used, answer = {}, [], [], ""
-    for line in p.stdout.decode("utf-8", "replace").splitlines():
+    for line in raw.decode("utf-8", "replace").splitlines():
         try:
             o = json.loads(line)
             content = (o.get("message") or {}).get("content")
@@ -1283,7 +1357,7 @@ def send(pc, to, text):
                 txt = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
                 out.append((calls[b["tool_use_id"]], ("ERRORE " if b.get("is_error") else "") + " ".join(txt.split())))
     if not out:
-        raise PollError(f"nessun SendMessage nell'output di claude -p (rc={p.returncode}, "
+        raise PollError(f"nessun SendMessage nell'output di claude -p (rc={rc}, "
                         f"tool chiamati {used or 'nessuno'}, risposta {answer[:200]!r})")
     return out
 
@@ -1435,17 +1509,18 @@ def ping_window(reason):
         raise PollError("claude non trovato nel PATH")
     cmd = [exe, "-p", "ok", "--model", "haiku", "--max-turns", "1", "--no-session-persistence"]
     try:
-        p = subprocess.run(cmd, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL, capture_output=True,
-                           timeout=POLL_TIMEOUT, creationflags=NOWIN)
+        rc, raw, err = run_cli(cmd, POLL_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise PollError(f"ping: claude -p oltre {POLL_TIMEOUT}s")
     except OSError as e:
         raise PollError(f"ping: claude non avviabile: {e}")
-    if p.returncode:
-        err = (p.stderr or p.stdout).decode("utf-8", "replace").strip()
-        raise PollError(f"ping: claude -p rc={p.returncode}: {err[:200]}")
+    if rc:
+        msg = (err or raw).decode("utf-8", "replace").strip()
+        raise PollError(f"ping: claude -p rc={rc}: {msg[:200]}")
     log("claude", f"PING ({reason}): finestra avviata con claude -p (haiku)")
-    update_state("claude", poll_epoch=0)  # il prossimo tick rilegge l'uso e vede la finestra nuova
+    # il poll subito, per vedere la finestra nuova. Con poll_epoch=0 il widget non lo faceva: contava
+    # il suo ultimo giro, e aspettava l'intervallo intero
+    update_state("claude", poll_at=now())
 
 
 def ping_now():
@@ -1668,6 +1743,14 @@ def interval(name, pc, st):
     return min(pc["interval"], pc["near_interval"]) if near else pc["interval"]
 
 
+def next_poll(name, pc, st):
+    """Epoch del prossimo poll: interval dopo l'ultimo, o prima se qualcuno l'ha chiesto con poll_at
+    (il ping che apre una finestra, il ritentativo con la rete giu'). Lo azzera il poll che parte."""
+    due = to_int(st.get("poll_epoch")) + interval(name, pc, st)
+    at = to_int(st.get("poll_at"))
+    return min(due, at) if at else due
+
+
 def poll(name, force=False):
     """Un poll del provider. Spento: niente. Fresco e non forzato: niente."""
     cfg = load_config()
@@ -1697,11 +1780,11 @@ def provider_lock(name, wait):
 def _poll(name, pc, force):
     st = load_state().get(name, {})
     t = now()
-    if not force and t - int(st.get("poll_epoch") or 0) < interval(name, pc, st):
+    if not force and t < next_poll(name, pc, st):
         return
     errs = config_errors(pc)
     # Il poll si annuncia subito: widget e loop non ne lanciano un altro
-    update_state(name, poll_epoch=t, limit=pc["limit"], interval=pc["interval"])
+    update_state(name, poll_epoch=t, poll_at=0, limit=pc["limit"], interval=pc["interval"])
     if errs:
         update_state(name, err="configurazione: " + "; ".join(errs))
         log(name, "ERRORE configurazione: " + "; ".join(errs))
@@ -1718,8 +1801,12 @@ def _poll(name, pc, force):
     try:
         r = READERS[name](pc, blocked)
     except PollError as e:
-        log(name, f"ERRORE poll: {e}")
+        net = isinstance(e, NetDown)
+        if not (net and st.get("err") == str(e)):  # rete giu' a lungo: una riga, non una ogni NET_RETRY s
+            log(name, f"ERRORE poll: {e}" + (f", riprovo ogni {NET_RETRY}s" if net else ""))
         fields = {"err": str(e), "blocked": int(blocked)}
+        if net:
+            fields["poll_at"] = now() + NET_RETRY
         resets = to_int(st.get("resets"))
         if blocked and st.get("manual"):
             pass  # a mano: niente sblocco al reset, e niente avviso sul reset sconosciuto
@@ -2478,7 +2565,7 @@ def loop(only):
         # Si dorme fino al primo provider in scadenza: se il widget fa il poll prima,
         # al risveglio lo state e' fresco e il turno salta
         st, t = load_state(), now()
-        due = [int(st.get(n, {}).get("poll_epoch") or 0) + interval(n, cfg[n], st.get(n, {})) - t for n in on]
+        due = [next_poll(n, cfg[n], st.get(n, {})) - t for n in on]
         wake = time.time() + min(max(5, min(due, default=60)), 300)
         # fra un poll e l'altro, col blocco attivo, si controlla che nessuno l'abbia tolto
         while time.time() < wake:
